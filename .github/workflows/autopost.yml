@@ -1,0 +1,73 @@
+name: AutoPost — Vibe Arena
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Content format (post = 4:5, reel = 9:16 Shorts/Reel)'
+        required: false
+        default: 'post'
+        type: choice
+        options:
+          - post
+          - reel
+  schedule:
+    - cron: '30 */4 * * *' # Posts
+    - cron: '0 14,23 * * *' # Reels/Shorts (9:16)
+
+permissions:
+  contents: write
+
+jobs:
+  autopost:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Resolve Run Mode (4:5 Post vs 9:16 Shorts/Reel)
+        id: mode
+        run: |
+          RUN_MODE="${{ github.event.inputs.mode }}"
+          if [ -z "$RUN_MODE" ]; then
+            if [ "${{ github.event.schedule }}" = "0 14,23 * * *" ] && [ -n "0 14,23 * * *" ]; then
+              RUN_MODE="reel"
+            else
+              RUN_MODE="post"
+            fi
+          fi
+          echo "value=$RUN_MODE" >> "$GITHUB_OUTPUT"
+          echo "Selected AutoPost mode: $RUN_MODE"
+
+      - name: Generate Content, 9:16 Shorts / 4:5 Card & Media
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python runner.py --config autopost.config.json --mode "${{ steps.mode.outputs.value }}" --generate-only
+
+      - name: Commit Generated Media & Usage Log
+        run: |
+          git config user.name "AutoPost Studio Bot"
+          git config user.email "bot@autopoststudio.local"
+          git add output/ usage_log.json queue.json posted_history.json 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "AutoPost generated media (${{ steps.mode.outputs.value }})"
+          git push
+
+      - name: Publish to Social Media
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python runner.py --config autopost.config.json --mode "${{ steps.mode.outputs.value }}" --publish --image-url "https://raw.githubusercontent.com/mpsjayathilaka/vibe-arena-autopost/main/output/post_card.jpg"

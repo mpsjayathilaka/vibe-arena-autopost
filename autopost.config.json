@@ -1,13 +1,16 @@
 {
   "studioVersion": "1.1",
+  "engineVersion": "3.0.0",
   "page": {
     "id": "page_mxvig5a4_qu6r9",
     "name": "Vibe Arena",
     "niche": "Cricket",
     "active": true,
+    "emergencyPause": false,
     "platforms": [
       "facebook"
-    ]
+    ],
+    "pausedPlatforms": []
   },
   "posts": {
     "sourceMode": "rss_news",
@@ -133,5 +136,46 @@
   "budgetGuard": {
     "maxImagesPerDay": 5,
     "maxVideosPerDay": 2
+  },
+  "rateLimitGuard": {
+    "minPostIntervalMinutes": 45,
+    "maxPostsPerDay": 6,
+    "maxReelsPerDay": 2,
+    "pauseOnRepeatedBlocks": true,
+    "maxConsecutiveBlocks": 3,
+    "alertCooldownMinutes": 180
+  },
+  "formatMorphing": {
+    "enabled": true,
+    "facebook": {
+      "enabled": true,
+      "aspectRatio": "4:5",
+      "linkPolicy": "no_links",
+      "maxHashtags": 5,
+      "maxChars": 1200
+    },
+    "telegram": {
+      "enabled": true,
+      "style": "punchy_summary",
+      "includeLink": true,
+      "maxHashtags": 3,
+      "maxChars": 650
+    },
+    "youtube": {
+      "enabled": true,
+      "aspectRatio": "9:16",
+      "titleMaxChars": 92,
+      "appendShortsTag": true,
+      "extraTags": ""
+    }
+  },
+  "approvalMode": {
+    "mode": "telegram_approval",
+    "timeoutMinutes": 15,
+    "riskTriggers": {
+      "factLockWarning": true,
+      "fallbackVisual": true,
+      "breakingKeywords": true
+    }
   }
 }

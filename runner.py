@@ -9,6 +9,7 @@ enforces daily budget caps, and publishes to Facebook / Instagram.
 import argparse
 import base64
 import datetime
+import hashlib
 import html as html_lib
 import io
 import json
@@ -16,16 +17,20 @@ import os
 import random
 import re
 import shutil
+import smtplib
 import subprocess
 import textwrap
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from email.message import EmailMessage
 from pathlib import Path
 
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
+ENGINE_VERSION = "3.0.0"
 OUTPUT_DIR = Path("output")
 USAGE_LOG = Path("usage_log.json")
 HISTORY_FILE = Path("posted_history.json")
@@ -37,7 +42,7 @@ VERTEX_EXPRESS_BASE = "https://aiplatform.googleapis.com/v1/publishers/google"
 def redact_secrets(text) -> str:
     s = str(text or "")
     s = re.sub(r"([?&](?:key|api_key|apikey|access_token|token|client_secret|refresh_token)=)[^&\s'\x22]+", r"\1REDACTED", s, flags=re.IGNORECASE)
-    s = re.sub(r"\b(AIza[0-9A-Za-z\-_]{20,}|AQ\.[0-9A-Za-z\-_+/=%]{16,}|EAA[0-9A-Za-z]{20,}|GOCSPX-[0-9A-Za-z\-_]{12,}|1//0[0-9A-Za-z\-_]{16,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b", "REDACTED", s)
+    s = re.sub(r"\b(AIza[0-9A-Za-z\-_]{20,}|AQ\.[0-9A-Za-z\-_+/=%]{16,}|EAA[0-9A-Za-z]{20,}|GOCSPX-[0-9A-Za-z\-_]{12,}|1//0[0-9A-Za-z\-_]{16,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|\d{8,10}:[0-9A-Za-z\-_]{30,})\b", "REDACTED", s)
     return s
 
 
@@ -79,6 +84,238 @@ def load_json(path: Path, default):
 
 def save_json(path: Path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+class PlatformBlockError(RuntimeError):
+    """Raised when a social platform returns HTTP 429, 5xx, or a temporary block/throttle error."""
+
+
+META_THROTTLE_CODES = {4, 17, 32, 341, 368, 613, 80001, 80004}
+
+
+def get_rate_limit_guard(config: dict) -> dict:
+    rg = config.get("rateLimitGuard", {}) or {}
+    reels_enabled = bool(config.get("reels", {}).get("enabled", False))
+    raw_reels_cap = int(rg.get("maxReelsPerDay", 2 if reels_enabled else 0))
+    return {
+        "minPostIntervalMinutes": max(0, int(rg.get("minPostIntervalMinutes", 45))),
+        "maxPostsPerDay": max(0, int(rg.get("maxPostsPerDay", 6))),
+        "maxReelsPerDay": max(0, raw_reels_cap) if reels_enabled else 0,
+        "pauseOnRepeatedBlocks": bool(rg.get("pauseOnRepeatedBlocks", True)),
+        "maxConsecutiveBlocks": max(1, int(rg.get("maxConsecutiveBlocks", 3))),
+        "alertCooldownMinutes": max(5, int(rg.get("alertCooldownMinutes", 180))),
+    }
+
+
+def _parse_utc_iso(ts: str):
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def check_publish_rate_limit(config: dict, platform: str, effective_mode: str = "post"):
+    """Returns (allowed: bool, reason: str) enforcing minPostIntervalMinutes, daily caps, and repeated-block pause."""
+    rg = get_rate_limit_guard(config)
+    usage = load_json(USAGE_LOG, {})
+    pub_state = usage.get("publishState", {})
+    plat_state = pub_state.get(platform, {})
+    now = datetime.datetime.utcnow()
+    today = now.strftime("%Y-%m-%d")
+
+    consecutive = int(plat_state.get("consecutiveBlocks", 0))
+    if rg["pauseOnRepeatedBlocks"] and consecutive >= rg["maxConsecutiveBlocks"]:
+        return False, f"paused after {consecutive} consecutive block/rate-limit errors (limit {rg['maxConsecutiveBlocks']})"
+
+    daily = plat_state.get("dailyCounts", {}).get(today, {})
+    if effective_mode == "reel":
+        cap = rg["maxReelsPerDay"]
+        used = int(daily.get("reel", 0))
+        if cap <= 0:
+            return False, "Reels publishing disabled or maxReelsPerDay=0"
+        if used >= cap:
+            return False, f"daily Reels cap reached ({used}/{cap}) for {today}"
+    else:
+        cap = rg["maxPostsPerDay"]
+        used = int(daily.get("post", 0))
+        if cap <= 0:
+            return False, "maxPostsPerDay=0"
+        if used >= cap:
+            return False, f"daily Posts cap reached ({used}/{cap}) for {today}"
+
+    min_gap = rg["minPostIntervalMinutes"]
+    last_dt = _parse_utc_iso(plat_state.get("lastPublishUtc", ""))
+    if min_gap > 0 and last_dt is not None:
+        elapsed_min = (now - last_dt).total_seconds() / 60.0
+        if elapsed_min < min_gap:
+            remain = max(1, int(round(min_gap - elapsed_min)))
+            return False, f"minPostIntervalMinutes ({min_gap}m) not met; last publish {int(elapsed_min)}m ago ({remain}m remaining)"
+
+    return True, "ok"
+
+
+def record_publish_outcome(platform: str, effective_mode: str, success: bool, is_block: bool = False, reason: str = "") -> int:
+    usage = load_json(USAGE_LOG, {})
+    pub_state = usage.setdefault("publishState", {})
+    plat_state = pub_state.setdefault(platform, {})
+    now = datetime.datetime.utcnow()
+    now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    today = now.strftime("%Y-%m-%d")
+
+    if success:
+        plat_state["lastPublishUtc"] = now_iso
+        plat_state["consecutiveBlocks"] = 0
+        plat_state["lastError"] = ""
+        daily_counts = plat_state.setdefault("dailyCounts", {})
+        day_rec = daily_counts.setdefault(today, {"post": 0, "reel": 0})
+        key = "reel" if effective_mode == "reel" else "post"
+        day_rec[key] = int(day_rec.get(key, 0)) + 1
+        # Keep last 14 days of dailyCounts
+        if len(daily_counts) > 14:
+            for old_k in sorted(daily_counts.keys())[:-14]:
+                daily_counts.pop(old_k, None)
+        save_json(USAGE_LOG, usage)
+        return 0
+
+    if is_block:
+        blocks = int(plat_state.get("consecutiveBlocks", 0)) + 1
+        plat_state["consecutiveBlocks"] = blocks
+        plat_state["lastBlockUtc"] = now_iso
+        plat_state["lastError"] = redact_secrets(reason)[:300]
+        save_json(USAGE_LOG, usage)
+        return blocks
+
+    plat_state["lastError"] = redact_secrets(reason)[:300]
+    save_json(USAGE_LOG, usage)
+    return int(plat_state.get("consecutiveBlocks", 0))
+
+
+def _is_block_or_throttle_response(resp, platform: str) -> tuple:
+    status = getattr(resp, "status_code", 0)
+    if status == 429 or status >= 500:
+        return True, f"HTTP {status}"
+    try:
+        data = resp.json()
+    except Exception:
+        return False, ""
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            code = err.get("code")
+            msg = str(err.get("message", ""))
+            msg_low = msg.lower()
+            if code in META_THROTTLE_CODES or any(k in msg_low for k in ("rate limit", "too many", "temporarily blocked", "quotaexceeded", "ratelimitexceeded", "limit reached", "action blocked")):
+                return True, f"API code={code} ({redact_secrets(msg)[:160]})"
+            errors_list = err.get("errors")
+            if isinstance(errors_list, list):
+                for item in errors_list:
+                    if isinstance(item, dict) and str(item.get("reason", "")).lower() in ("quotaexceeded", "ratelimitexceeded", "userratelimitexceeded", "backenderror"):
+                        return True, f"API reason={item.get('reason')}"
+        if data.get("ok") is False and int(data.get("error_code", 0) or 0) in (429, 500, 502, 503, 504):
+            return True, f"Telegram error_code={data.get('error_code')}"
+    return False, ""
+
+
+def request_with_backoff(method: str, url: str, platform: str, max_retries: int = 3, **kwargs):
+    """Executes an HTTP request with exponential backoff + jitter on 429/5xx/platform throttle responses."""
+    last_reason = ""
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.request(method, url, **kwargs)
+        except requests.RequestException as exc:
+            last_reason = redact_secrets(exc)
+            if attempt < max_retries:
+                delay = min(60.0, (2 ** (attempt + 1)) + random.uniform(0.5, 2.5))
+                print(f"[RateLimitGuard:{platform}] Network error ({last_reason}); retrying in {delay:.1f}s ({attempt + 1}/{max_retries})...")
+                time.sleep(delay)
+                continue
+            raise PlatformBlockError(f"{platform} network/timeout after retries: {last_reason}") from None
+
+        is_block, reason = _is_block_or_throttle_response(resp, platform)
+        if not is_block:
+            return resp
+
+        last_reason = reason
+        if attempt < max_retries:
+            retry_after = resp.headers.get("Retry-After", "")
+            try:
+                ra_sec = min(60.0, max(1.0, float(retry_after))) if retry_after else 0.0
+            except Exception:
+                ra_sec = 0.0
+            delay = max(ra_sec, min(60.0, (2 ** (attempt + 1)) + random.uniform(0.5, 2.5)))
+            print(f"[RateLimitGuard:{platform}] Throttle/block ({reason}); backing off {delay:.1f}s ({attempt + 1}/{max_retries})...")
+            time.sleep(delay)
+            continue
+        raise PlatformBlockError(f"{platform} rate-limit/block after {max_retries} retries: {last_reason}")
+
+    raise PlatformBlockError(f"{platform} rate-limit/block: {last_reason}")
+
+
+def send_redacted_block_alert(config: dict, platform: str, consecutive_blocks: int, reason: str):
+    """Sends a redacted Telegram and/or SMTP Email alert when repeated blocks halt a run, respecting cooldown."""
+    rg = get_rate_limit_guard(config)
+    usage = load_json(USAGE_LOG, {})
+    pub_state = usage.setdefault("publishState", {})
+    now = datetime.datetime.utcnow()
+    last_alert_dt = _parse_utc_iso(pub_state.get("lastAlertUtc", ""))
+    if last_alert_dt is not None:
+        elapsed = (now - last_alert_dt).total_seconds() / 60.0
+        if elapsed < rg["alertCooldownMinutes"]:
+            print(f"[Alert] Skipping block alert (cooldown active: {int(elapsed)}m / {rg['alertCooldownMinutes']}m).")
+            return
+
+    page_name = config.get("page", {}).get("name", "AutoPost Studio Page")
+    safe_reason = redact_secrets(reason)[:280]
+    alert_text = (
+        f"[AutoPost Studio Alert] Publishing paused for '{page_name}' ({platform}) "
+        f"after {consecutive_blocks} consecutive rate-limit/block errors. "
+        f"Last reason: {safe_reason}"
+    )
+    sent_any = False
+
+    tg_token = (os.getenv("ALERT_TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_BOT_TOKEN", "")).strip()
+    tg_chat = (os.getenv("ALERT_TELEGRAM_CHAT_ID", "") or os.getenv("TG_CHAT_ID", "")).strip()
+    if tg_token and tg_chat:
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                data={"chat_id": tg_chat, "text": alert_text},
+                timeout=20,
+            )
+            if r.ok:
+                print("[Alert] Sent redacted Telegram block alert.")
+                sent_any = True
+        except Exception as exc:
+            print(f"[Alert] Telegram alert failed: {redact_secrets(exc)}")
+
+    smtp_host = os.getenv("ALERT_SMTP_HOST", "").strip()
+    smtp_user = os.getenv("ALERT_SMTP_USER", "").strip()
+    smtp_pass = os.getenv("ALERT_SMTP_PASS", "").strip()
+    email_to = os.getenv("ALERT_EMAIL_TO", "").strip()
+    if smtp_host and smtp_user and smtp_pass and email_to:
+        try:
+            smtp_port = int(os.getenv("ALERT_SMTP_PORT", "587") or "587")
+            msg = EmailMessage()
+            msg["Subject"] = f"[AutoPost Studio] Publishing Paused — {page_name} ({platform})"
+            msg["From"] = smtp_user
+            msg["To"] = email_to
+            msg.set_content(alert_text)
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+            print("[Alert] Sent redacted Email block alert.")
+            sent_any = True
+        except Exception as exc:
+            print(f"[Alert] Email alert failed: {redact_secrets(exc)}")
+
+    if sent_any:
+        pub_state["lastAlertUtc"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        save_json(USAGE_LOG, usage)
+    else:
+        print(f"[Alert] No Telegram/SMTP alert credentials configured; logged locally: {alert_text}")
 
 
 def check_and_increment_budget(config: dict, kind: str = "image") -> bool:
@@ -773,12 +1010,13 @@ def generate_copy_with_ai(config: dict, mode: str = "post") -> dict:
         out.update(audited)
         out["factCheckStatus"] = fc_meta["factCheckStatus"]
         out["spellingFixes"] = fc_meta["spellingFixes"]
+        out["factCheckIssues"] = fc_meta.get("factCheckIssues", [])
         headline = strip_html(out.get("headline") or (feed_item or {}).get("title") or f"{page.get('name', 'AutoPost')} Update", is_title=True)
         raw_cap = (out.get("caption") or "").strip()
         if not raw_cap:
             summary_txt = strip_html((feed_item or {}).get("summary", ""))
             raw_cap = f"{headline}\n\n{summary_txt}" if summary_txt else headline
-        shorts_tag = "#Shorts" if (mode == "reel" or "youtube" in page.get("platforms", [])) else ""
+        shorts_tag = "#Shorts" if (mode == "reel" or (bool(reels.get("enabled", False)) and "youtube" in page.get("platforms", []))) else ""
         raw_tags = f"{posts.get('hashtags', '')} {brand.get('hashtags', '')} {shorts_tag}".strip()
         tags = [t if t.startswith("#") else f"#{t}" for t in raw_tags.split() if t.strip()]
         missing_tags = [t for t in dict.fromkeys(tags) if t.lower() not in raw_cap.lower()]
@@ -786,8 +1024,10 @@ def generate_copy_with_ai(config: dict, mode: str = "post") -> dict:
         if mode == "reel" and not out.get("hook"):
             out["hook"] = reels.get("hookStyle") or f"Breaking: {headline[:72]}"
         out["caption"] = (f"{raw_cap}\n\n{' '.join(missing_tags)}" if missing_tags else raw_cap).strip()
-        if feed_item and feed_item.get("link") and posts.get("linkRule") == "first_comment" and not out.get("firstComment"):
-            out["firstComment"] = f"Read more: {feed_item['link']}"
+        if feed_item and feed_item.get("link"):
+            out["sourceUrl"] = str(feed_item["link"]).strip()
+            if posts.get("linkRule") == "first_comment" and not out.get("firstComment"):
+                out["firstComment"] = f"Read more: {feed_item['link']}"
         if feed_item and feed_item.get("sourceImageUrl"):
             out["sourceImageUrl"] = feed_item["sourceImageUrl"]
         return out
@@ -1073,16 +1313,178 @@ def render_free_reel_video(card_path: Path, post_data: dict, config: dict):
         return None
 
 
-def generate_ai_image(config: dict, post_data: dict, mode: str = "post") -> Path:
-    posts = config.get("posts", {})
-    reels = config.get("reels", {})
+def validate_media_aspect_and_resolution(img_path: Path, mode: str = "post") -> Path:
+    """Ensures generated media matches exact 4:5 (1080x1350) or 9:16 (1080x1920) dimensions."""
+    target_w, target_h = (1080, 1920) if mode == "reel" else (1080, 1350)
+    expected_ratio = target_w / float(target_h)
+    ratio_label = "9:16" if mode == "reel" else "4:5"
+    img = Image.open(img_path).convert("RGB")
+    w, h = img.size
+    actual_ratio = (w / float(h)) if h else 0.0
+    if w < target_w or h < target_h or abs(actual_ratio - expected_ratio) > 0.02:
+        print(f"[MediaGuard] Resizing/fitting {w}x{h} -> {target_w}x{target_h} ({ratio_label})")
+        img = ImageOps.fit(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
+        img.save(img_path, format="JPEG", quality=94, subsampling=0)
+    else:
+        print(f"[MediaGuard] Validated {w}x{h} ({ratio_label})")
+    return img_path
+
+
+def build_clean_local_fallback_asset(config: dict, mode: str = "post") -> Path:
+    """Tier (d) deterministic clean local fallback asset that cannot fail even without fonts/network."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    w, h = (1080, 1920) if mode == "reel" else (1080, 1350)
     brand = config.get("brandKit", {})
+    bg_rgb = hex_to_rgb(brand.get("primaryColor", "#1e293b"))
+    canvas = Image.new("RGB", (w, h), bg_rgb)
+    logo_file = Path("brand_logo.png")
+    if logo_file.exists():
+        try:
+            logo = Image.open(logo_file).convert("RGBA")
+            max_dim = int(min(w, h) * 0.35)
+            logo.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            canvas.paste(logo, ((w - logo.width) // 2, (h - logo.height) // 2), logo)
+        except Exception:
+            pass
+    out_path = OUTPUT_DIR / "post_card.jpg"
+    canvas.save(out_path, format="JPEG", quality=92, subsampling=0)
+    return out_path
+
+
+def _try_primary_ai_provider(config: dict, prompt: str, mode: str):
+    """Tier (a): Primary configured Image AI provider (Google Imagen/Gemini, OpenAI, Fal.ai, or Free Pollinations)."""
+    posts = config.get("posts", {})
     image_ai = posts.get("imageAi") or {}
     provider_key = (image_ai.get("providerKey") or "").lower()
     model = (image_ai.get("model") or "").strip()
     model_lower = model.lower()
     plan_mode = (image_ai.get("planMode") or "").lower()
     free_endpoint = (image_ai.get("freeImageEndpoint") or os.getenv("FREE_IMAGE_ENDPOINT", "")).strip().rstrip("/")
+
+    if provider_key == "rss_source_image" or model_lower == "rss_source_image":
+        return None, "skipped (RSS-priority mode)"
+
+    if plan_mode == "free" or "pollinations" in model_lower:
+        if not free_endpoint:
+            return None, "freeImageEndpoint not configured"
+        w, h = (1080, 1920) if mode == "reel" else (1080, 1350)
+        seed = random.randint(1, 999999)
+        url = f"{free_endpoint}/{urllib.parse.quote(prompt[:900])}?width={w}&height={h}&model=flux&nologo=true&seed={seed}"
+        r = requests.get(url, timeout=90)
+        r.raise_for_status()
+        if len(r.content) < 1024:
+            raise RuntimeError("Free image provider returned empty payload")
+        return r.content, f"Pollinations ({w}x{h})"
+
+    secret_env = image_ai.get("secretEnv") or ""
+    api_key = (os.getenv(secret_env, "") if secret_env else "").strip()
+    if not api_key:
+        for fallback_env in ("GEMINI_API_KEY", "OPENAI_API_KEY", "FAL_KEY", "FAL_API_KEY"):
+            val = os.getenv(fallback_env, "").strip()
+            if val and image_ai:
+                api_key = val
+                break
+    if not image_ai or not api_key:
+        return None, "no paid Image AI key configured"
+
+    name_lower = (image_ai.get("name") or "").lower()
+    endpoint = (image_ai.get("endpoint") or "").strip().rstrip("/")
+    is_imagen = "imagen" in model_lower
+    is_google = is_google_api_key(api_key) or "gemini" in name_lower or "google" in name_lower or "generativelanguage.googleapis.com" in endpoint or "aiplatform.googleapis.com" in endpoint or is_imagen
+    is_fal = "fal" in name_lower or "fal.run" in endpoint or "fal.ai" in endpoint or "FAL" in secret_env.upper()
+    is_openai = (not is_google) and (api_key.startswith("sk-") or "openai" in name_lower or "dall-e" in model_lower or "gpt-image" in model_lower)
+
+    if is_google and is_imagen:
+        base = endpoint or GEMINI_PUBLIC_BASE
+        target_model = model or "imagen-3.0-generate-002"
+        r = google_post_with_fallback(
+            base,
+            f"/models/{target_model}:predict",
+            api_key,
+            {"instances": [{"prompt": prompt}], "parameters": {"sampleCount": 1, "aspectRatio": "9:16" if mode == "reel" else "3:4"}},
+            timeout=60,
+        )
+        r.raise_for_status()
+        b64 = r.json()["predictions"][0]["bytesBase64Encoded"]
+        return base64.b64decode(b64), f"Google {target_model}"
+
+    if is_google:
+        base = endpoint or GEMINI_PUBLIC_BASE
+        target_model = model or "gemini-2.5-flash-image"
+        r = google_post_with_fallback(
+            base,
+            f"/models/{target_model}:generateContent",
+            api_key,
+            {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}},
+            timeout=60,
+        )
+        r.raise_for_status()
+        parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if inline and inline.get("data"):
+                return base64.b64decode(inline["data"]), f"Google {target_model}"
+        raise RuntimeError(f"Gemini image model '{target_model}' returned no inlineData image.")
+
+    if is_openai:
+        base = endpoint or "https://api.openai.com/v1"
+        target_model = model or "gpt-image-1"
+        payload = (
+            {"model": target_model, "prompt": prompt, "size": "1024x1536"}
+            if target_model.startswith("gpt-image")
+            else {"model": target_model, "prompt": prompt, "size": "1024x1792" if mode == "reel" else "1024x1024", "response_format": "b64_json"}
+        )
+        r = requests.post(f"{base}/images/generations", headers={"Authorization": f"Bearer {api_key}"}, json=payload, timeout=60)
+        r.raise_for_status()
+        item = r.json()["data"][0]
+        if item.get("b64_json"):
+            return base64.b64decode(item["b64_json"]), f"OpenAI {target_model}"
+        img_res = requests.get(item["url"], timeout=60)
+        img_res.raise_for_status()
+        return img_res.content, f"OpenAI {target_model}"
+
+    if is_fal:
+        fal_model = model or "fal-ai/flux/schnell"
+        url = f"https://fal.run/{fal_model}" if (not endpoint or endpoint == "https://fal.run") else endpoint
+        r = requests.post(url, headers={"Authorization": f"Key {api_key}"}, json={"prompt": prompt, "image_size": "portrait_16_9" if mode == "reel" else "portrait_4_3"}, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        img_url = (data.get("images") or [{}])[0].get("url") or (data.get("image") or {}).get("url")
+        if not img_url:
+            raise RuntimeError("Fal.ai returned no image URL.")
+        img_res = requests.get(img_url, timeout=60)
+        img_res.raise_for_status()
+        return img_res.content, f"Fal {fal_model}"
+
+    return None, f"unsupported provider ({image_ai.get('name', 'Unknown')})"
+
+
+def _try_rss_article_image(post_data: dict):
+    """Tier (b): Fetch RSS article image (media:content / enclosure / og:image)."""
+    src_img = (post_data.get("sourceImageUrl") or "").strip()
+    if not src_img:
+        return None, "no sourceImageUrl in post payload"
+    r = requests.get(src_img, headers={"User-Agent": "AutoPostStudioBot/1.0"}, timeout=30)
+    r.raise_for_status()
+    if len(r.content) < 1024:
+        raise RuntimeError(f"RSS image too small ({len(r.content)} bytes)")
+    return r.content, redact_secrets(src_img)
+
+
+def generate_ai_image(config: dict, post_data: dict, mode: str = "post") -> Path:
+    posts = config.get("posts", {})
+    reels = config.get("reels", {})
+    brand = config.get("brandKit", {})
+    reels_enabled = bool(reels.get("enabled", False))
+    if mode == "reel" and not reels_enabled:
+        print("[MediaGuard] Reels disabled in config — skipping 9:16 reel media generation and using 4:5 post format.")
+        mode = "post"
+
+    image_ai = posts.get("imageAi") or {}
+    provider_key = (image_ai.get("providerKey") or "").lower()
+    model_lower = (image_ai.get("model") or "").strip().lower()
+    plan_mode = (image_ai.get("planMode") or "").lower()
+    use_rss_first = (provider_key == "rss_source_image" or model_lower == "rss_source_image" or plan_mode == "free")
 
     style_guide = reels.get("visualPrompt", "") if mode == "reel" else posts.get("visualPrompt", "")
     headline_txt = (post_data.get("headline") or config.get("page", {}).get("name", "Social Post")).strip()
@@ -1100,148 +1502,53 @@ def generate_ai_image(config: dict, post_data: dict, mode: str = "post") -> Path
         ]
         prompt = ". ".join([p for p in prompt_parts if p])
 
-    use_rss_priority = (
-        provider_key == "rss_source_image"
-        or model_lower == "rss_source_image"
-        or plan_mode == "free"
-        or "pollinations" in model_lower
-    )
-    if use_rss_priority:
-        # Priority 1: RSS / Source Article Image -> 4:5 Dark Infographic News Card + Brand Watermark
-        src_img = (post_data.get("sourceImageUrl") or "").strip()
-        if src_img:
+    card_path = None
+    tier_order = ("rss", "primary_ai") if use_rss_first else ("primary_ai", "rss")
+
+    for tier in tier_order:
+        if card_path is not None:
+            break
+        if tier == "primary_ai":
             try:
-                r = requests.get(src_img, headers={"User-Agent": "AutoPostStudioBot/1.0"}, timeout=30)
-                r.raise_for_status()
-                if len(r.content) > 1024:
-                    print(f"[ImageAI] Free Mode • RSS Source Image downloaded: {src_img}")
-                    card = render_infographic_card(r.content, config, headline_txt, mode, post_data.get("hook", ""))
-                    if mode == "reel":
-                        render_free_reel_video(card, post_data, config)
-                    return card
+                img_bytes, detail = _try_primary_ai_provider(config, prompt, mode)
+                if img_bytes:
+                    if plan_mode == "free" or "pollinations" in model_lower:
+                        card_path = render_infographic_card(img_bytes, config, headline_txt, mode, post_data.get("hook", ""))
+                    else:
+                        card_path = save_fitted_image(img_bytes, config, mode)
+                    post_data["visualTier"] = "tier_a_ai"
+                    print(f"[MediaFallback] Tier (a) Primary AI provider succeeded ({redact_secrets(detail)})")
+                else:
+                    print(f"[MediaFallback] Tier (a) Primary AI skipped ({redact_secrets(detail)})")
             except Exception as exc:
-                print(f"[ImageAI] RSS source image failed ({exc}); trying Pollinations fallback...")
-        # Priority 2: Pollinations.ai Flux (1080x1920 for Shorts/Reels, 1080x1350 for Posts, nologo=true)
-        if free_endpoint:
+                print(f"[MediaFallback] Tier (a) Primary AI failed ({redact_secrets(exc)}); advancing fallback chain...")
+        elif tier == "rss":
             try:
-                w, h = (1080, 1920) if mode == "reel" else (1080, 1350)
-                seed = random.randint(1, 999999)
-                url = f"{free_endpoint}/{urllib.parse.quote(prompt[:900])}?width={w}&height={h}&model=flux&nologo=true&seed={seed}"
-                r = requests.get(url, timeout=90)
-                r.raise_for_status()
-                print(f"[ImageAI] Free Mode • Pollinations Fallback generated ({w}x{h})")
-                card = render_infographic_card(r.content, config, headline_txt, mode, post_data.get("hook", ""))
-                if mode == "reel":
-                    render_free_reel_video(card, post_data, config)
-                return card
+                img_bytes, detail = _try_rss_article_image(post_data)
+                if img_bytes:
+                    card_path = render_infographic_card(img_bytes, config, headline_txt, mode, post_data.get("hook", ""))
+                    post_data["visualTier"] = "tier_b_rss"
+                    print(f"[MediaFallback] Tier (b) RSS article image succeeded ({detail})")
+                else:
+                    print(f"[MediaFallback] Tier (b) RSS article image skipped ({detail})")
             except Exception as exc:
-                print(f"[ImageAI] Pollinations fallback failed ({exc}); using brand card...")
-        # Priority 3: Brand Gradient Card Fallback
-        card = build_brand_card(config, headline_txt, mode)
-        if mode == "reel":
-            render_free_reel_video(card, post_data, config)
-        return card
+                print(f"[MediaFallback] Tier (b) RSS article image failed ({redact_secrets(exc)}); advancing fallback chain...")
 
-    secret_env = image_ai.get("secretEnv") or ""
-    api_key = (os.getenv(secret_env, "") if secret_env else "").strip()
-    if not api_key:
-        for fallback_env in ("GEMINI_API_KEY", "OPENAI_API_KEY", "FAL_KEY", "FAL_API_KEY"):
-            val = os.getenv(fallback_env, "").strip()
-            if val and image_ai:
-                api_key = val
-                break
+    if card_path is None:
+        try:
+            card_path = build_brand_card(config, headline_txt, mode)
+            post_data["visualTier"] = "tier_c_branded_card"
+            print("[MediaFallback] Tier (c) Branded Pillow infographic card succeeded.")
+        except Exception as exc:
+            print(f"[MediaFallback] Tier (c) Branded Pillow card failed ({redact_secrets(exc)}); using Tier (d) clean local fallback.")
+            card_path = build_clean_local_fallback_asset(config, mode)
+            post_data["visualTier"] = "tier_d_local_fallback"
+            print("[MediaFallback] Tier (d) Clean local fallback asset used.")
 
-    if not image_ai or not api_key:
-        print("[ImageAI] No Image Generation AI configured — using brand card fallback.")
-        return build_brand_card(config, post_data.get("headline", ""))
-
-    name_lower = (image_ai.get("name") or "").lower()
-    endpoint = (image_ai.get("endpoint") or "").strip().rstrip("/")
-
-    is_imagen = "imagen" in model_lower
-    is_google = is_google_api_key(api_key) or "gemini" in name_lower or "google" in name_lower or "generativelanguage.googleapis.com" in endpoint or "aiplatform.googleapis.com" in endpoint or is_imagen
-    is_fal = "fal" in name_lower or "fal.run" in endpoint or "fal.ai" in endpoint or "FAL" in secret_env.upper()
-    is_openai = (not is_google) and (api_key.startswith("sk-") or "openai" in name_lower or "dall-e" in model_lower or "gpt-image" in model_lower)
-
-    if is_google and is_imagen:
-        base = endpoint or GEMINI_PUBLIC_BASE
-        target_model = model or "imagen-3.0-generate-002"
-        r = google_post_with_fallback(
-            base,
-            f"/models/{target_model}:predict",
-            api_key,
-            {
-                "instances": [{"prompt": prompt}],
-                "parameters": {"sampleCount": 1, "aspectRatio": "9:16" if mode == "reel" else "3:4"},
-            },
-            timeout=60,
-        )
-        r.raise_for_status()
-        b64 = r.json()["predictions"][0]["bytesBase64Encoded"]
-        return save_fitted_image(base64.b64decode(b64), config, mode)
-
-    if is_google:
-        base = endpoint or GEMINI_PUBLIC_BASE
-        target_model = model or "gemini-2.5-flash-image"
-        r = google_post_with_fallback(
-            base,
-            f"/models/{target_model}:generateContent",
-            api_key,
-            {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
-            },
-            timeout=60,
-        )
-        r.raise_for_status()
-        parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        for part in parts:
-            inline = part.get("inlineData") or part.get("inline_data")
-            if inline and inline.get("data"):
-                return save_fitted_image(base64.b64decode(inline["data"]), config, mode)
-        raise RuntimeError(f"Gemini image model '{target_model}' returned no inlineData image.")
-
-    if is_openai:
-        base = endpoint or "https://api.openai.com/v1"
-        target_model = model or "gpt-image-1"
-        payload = (
-            {"model": target_model, "prompt": prompt, "size": "1024x1536"}
-            if target_model.startswith("gpt-image")
-            else {"model": target_model, "prompt": prompt, "size": "1024x1792" if mode == "reel" else "1024x1024", "response_format": "b64_json"}
-        )
-        r = requests.post(
-            f"{base}/images/generations",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=payload,
-            timeout=60,
-        )
-        r.raise_for_status()
-        item = r.json()["data"][0]
-        if item.get("b64_json"):
-            return save_fitted_image(base64.b64decode(item["b64_json"]), config, mode)
-        img_res = requests.get(item["url"], timeout=60)
-        img_res.raise_for_status()
-        return save_fitted_image(img_res.content, config, mode)
-
-    if is_fal:
-        fal_model = model or "fal-ai/flux/schnell"
-        url = f"https://fal.run/{fal_model}" if (not endpoint or endpoint == "https://fal.run") else endpoint
-        r = requests.post(
-            url,
-            headers={"Authorization": f"Key {api_key}"},
-            json={"prompt": prompt, "image_size": "portrait_16_9" if mode == "reel" else "portrait_4_3"},
-            timeout=60,
-        )
-        r.raise_for_status()
-        data = r.json()
-        img_url = (data.get("images") or [{}])[0].get("url") or (data.get("image") or {}).get("url")
-        if not img_url:
-            raise RuntimeError("Fal.ai returned no image URL.")
-        img_res = requests.get(img_url, timeout=60)
-        img_res.raise_for_status()
-        return save_fitted_image(img_res.content, config, mode)
-
-    raise RuntimeError(f"Unsupported Image AI provider: {image_ai.get('name', 'Unknown')}")
+    card_path = validate_media_aspect_and_resolution(card_path, mode)
+    if mode == "reel" and reels_enabled:
+        render_free_reel_video(card_path, post_data, config)
+    return card_path
 
 
 def resolve_facebook_page_token(page_id: str, raw_token: str) -> str:
@@ -1306,17 +1613,21 @@ def publish_facebook(image_path: Path, caption: str, first_comment: str = ""):
 
     if has_image:
         url = f"https://graph.facebook.com/v21.0/{page_id}/photos"
-        with open(image_path, "rb") as f:
-            r = requests.post(
-                url,
-                data={"caption": caption, "published": "true", "access_token": page_token},
-                files={"source": f},
-                timeout=60,
-            )
+        img_bytes = Path(image_path).read_bytes()
+        r = request_with_backoff(
+            "POST",
+            url,
+            "facebook",
+            data={"caption": caption, "published": "true", "access_token": page_token},
+            files={"source": (Path(image_path).name, img_bytes, "image/jpeg")},
+            timeout=60,
+        )
     else:
         url = f"https://graph.facebook.com/v21.0/{page_id}/feed"
-        r = requests.post(
+        r = request_with_backoff(
+            "POST",
             url,
+            "facebook",
             data={"message": caption, "access_token": page_token},
             timeout=60,
         )
@@ -1336,12 +1647,16 @@ def publish_facebook(image_path: Path, caption: str, first_comment: str = ""):
     print(f"[Facebook] Published post_id={post_id} via {'/photos' if has_image else '/feed'}")
 
     if first_comment and post_id:
-        cr = requests.post(
+        cr = request_with_backoff(
+            "POST",
             f"https://graph.facebook.com/v21.0/{post_id}/comments",
+            "facebook",
+            max_retries=2,
             data={"message": first_comment, "access_token": page_token},
             timeout=30,
         )
         print(f"[Facebook] First comment response: {cr.status_code}")
+    return True
 
 
 def publish_instagram(image_url: str, caption: str):
@@ -1349,34 +1664,74 @@ def publish_instagram(image_url: str, caption: str):
     token = os.getenv("META_ACCESS_TOKEN", "").strip()
     if not ig_id or not token or not image_url:
         print("[Instagram] Skipped (IG_USER_ID, META_ACCESS_TOKEN, or public image URL missing).")
-        return
+        return False
 
-    create = requests.post(
+    create = request_with_backoff(
+        "POST",
         f"https://graph.facebook.com/v21.0/{ig_id}/media",
+        "instagram",
         data={"image_url": image_url, "caption": caption, "access_token": token},
         timeout=60,
     ).json()
     if "error" in create:
-        raise RuntimeError(f"Instagram container error: {create['error']}")
+        raise RuntimeError(f"Instagram container error: {redact_secrets(create['error'])}")
 
-    pub = requests.post(
+    pub = request_with_backoff(
+        "POST",
         f"https://graph.facebook.com/v21.0/{ig_id}/media_publish",
+        "instagram",
         data={"creation_id": create["id"], "access_token": token},
         timeout=60,
     ).json()
+    if "error" in pub:
+        raise RuntimeError(f"Instagram publish error: {redact_secrets(pub['error'])}")
     print(f"[Instagram] Published media_id={pub.get('id')}")
+    return True
 
 
-def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict):
+def publish_telegram(image_path: Path, caption: str):
+    bot_token = os.getenv("TG_BOT_TOKEN", "").strip()
+    chat_id = (os.getenv("TG_CHANNEL_ID", "") or os.getenv("TG_CHAT_ID", "")).strip()
+    if not bot_token or not chat_id:
+        print("[Telegram] Skipped (TG_BOT_TOKEN or TG_CHANNEL_ID/TG_CHAT_ID not set).")
+        return False
+
+    has_image = bool(image_path and Path(image_path).exists())
+    if has_image:
+        img_bytes = Path(image_path).read_bytes()
+        r = request_with_backoff(
+            "POST",
+            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+            "telegram",
+            data={"chat_id": chat_id, "caption": caption[:1024]},
+            files={"photo": (Path(image_path).name, img_bytes, "image/jpeg")},
+            timeout=60,
+        )
+    else:
+        r = request_with_backoff(
+            "POST",
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            "telegram",
+            data={"chat_id": chat_id, "text": caption[:4096]},
+            timeout=60,
+        )
+    data = r.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram publish error: {redact_secrets(data)}")
+    print(f"[Telegram] Published message_id={data.get('result', {}).get('message_id')}")
+    return True
+
+
+def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict, yt_meta: dict = None):
     client_id = os.getenv("YT_CLIENT_ID", "").strip()
     client_secret = os.getenv("YT_CLIENT_SECRET", "").strip()
     refresh_token = os.getenv("YT_REFRESH_TOKEN", "").strip()
     if not (client_id and client_secret and refresh_token):
         print("[YouTube Shorts] Skipped (YT_CLIENT_ID, YT_CLIENT_SECRET, or YT_REFRESH_TOKEN not set).")
-        return
+        return False
     if not video_path or not video_path.exists():
         print("[YouTube Shorts] Skipped (reel_video.mp4 not found).")
-        return
+        return False
 
     tok_res = requests.post(
         "https://oauth2.googleapis.com/token",
@@ -1393,22 +1748,33 @@ def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict):
     if not access_token:
         raise RuntimeError("YouTube OAuth token refresh returned no access_token.")
 
-    raw_title = (post_data.get("headline") or config.get("page", {}).get("name") or "Latest Update").strip()
-    if "#shorts" not in raw_title.lower():
+    yt_meta = yt_meta or {}
+    raw_title = (yt_meta.get("title") or post_data.get("headline") or config.get("page", {}).get("name") or "Latest Update").strip()
+    if yt_meta.get("appendShortsTag", True) and "#shorts" not in raw_title.lower():
         yt_title = f"{raw_title[:91].rstrip()} #Shorts"
     else:
         yt_title = raw_title[:100]
-    yt_desc = (post_data.get("caption") or yt_title).strip()
-    if "#shorts" not in yt_desc.lower():
+    yt_desc = (yt_meta.get("description") or post_data.get("caption") or yt_title).strip()
+    if yt_meta.get("appendShortsTag", True) and "#shorts" not in yt_desc.lower():
         yt_desc = f"{yt_desc}\n\n#Shorts"
+    yt_tags = [str(t).strip() for t in (yt_meta.get("tags") or []) if str(t).strip()][:15]
 
     niche_low = f"{config.get('page', {}).get('niche', '')} {config.get('page', {}).get('name', '')}".lower()
     category_id = "17" if any(k in niche_low for k in ("sport", "cricket", "football", "nba", "f1")) else ("25" if "news" in niche_low else "22")
     privacy = os.getenv("YT_PRIVACY_STATUS", "public").strip() or "public"
     video_bytes = video_path.read_bytes()
+    snippet_obj = {
+        "title": yt_title,
+        "description": yt_desc[:4900],
+        "categoryId": category_id,
+    }
+    if yt_tags:
+        snippet_obj["tags"] = yt_tags
 
-    init_res = requests.post(
+    init_res = request_with_backoff(
+        "POST",
         "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        "youtube",
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json; charset=UTF-8",
@@ -1416,11 +1782,7 @@ def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict):
             "X-Upload-Content-Type": "video/mp4",
         },
         json={
-            "snippet": {
-                "title": yt_title,
-                "description": yt_desc[:4900],
-                "categoryId": category_id,
-            },
+            "snippet": snippet_obj,
             "status": {
                 "privacyStatus": privacy,
                 "selfDeclaredMadeForKids": False,
@@ -1433,8 +1795,10 @@ def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict):
     if not upload_url:
         raise RuntimeError("YouTube Data API did not return a resumable upload Location header.")
 
-    up_res = requests.put(
+    up_res = request_with_backoff(
+        "PUT",
         upload_url,
+        "youtube",
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "video/mp4",
@@ -1446,6 +1810,309 @@ def publish_youtube_shorts(video_path: Path, post_data: dict, config: dict):
     up_res.raise_for_status()
     vid_id = up_res.json().get("id", "")
     print(f"[YouTube Shorts] Published video_id={vid_id} -> https://youtube.com/shorts/{vid_id}")
+    return True
+
+
+def _split_body_and_hashtags(text: str):
+    raw = (text or "").strip()
+    tags = []
+    for tok in re.findall(r"#[A-Za-z0-9_]+", raw):
+        if tok.lower() not in [t.lower() for t in tags]:
+            tags.append(tok)
+    body = re.sub(r"(?:^|\s)#[A-Za-z0-9_]+", "", raw)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return body, tags
+
+
+def _extract_source_url(post_data: dict) -> str:
+    src = str(post_data.get("sourceUrl") or "").strip()
+    if src:
+        return src
+    fc = str(post_data.get("firstComment") or "")
+    m = re.search(r"https?://\S+", fc)
+    return m.group(0).rstrip(".,)") if m else ""
+
+
+def morph_post_for_platform(post_data: dict, config: dict, platform: str) -> dict:
+    """Smart Format Morphing: adapt one source post into platform-specific caption, hashtags, links, and Shorts metadata."""
+    fm = config.get("formatMorphing") or {}
+    reels_enabled = bool(config.get("reels", {}).get("enabled", False))
+    base_caption = (post_data.get("caption") or "").strip()
+    base_comment = (post_data.get("firstComment") or "").strip()
+    headline = (post_data.get("headline") or config.get("page", {}).get("name") or "Update").strip()
+    hook = (post_data.get("hook") or "").strip()
+    source_url = _extract_source_url(post_data)
+
+    if platform == "youtube":
+        if not reels_enabled:
+            return {"skip": True, "reason": "Reels/Shorts disabled in config — 9:16 rendering & YouTube upload skipped"}
+        yt_cfg = fm.get("youtube") or {}
+        append_shorts = bool(yt_cfg.get("appendShortsTag", True))
+        title_max = int(yt_cfg.get("titleMaxChars") or 92)
+        _, cap_tags = _split_body_and_hashtags(base_caption)
+        extra_raw = str(yt_cfg.get("extraTags") or "")
+        extra_tags = [t.strip().lstrip("#") for t in re.split(r"[,\n]+", extra_raw) if t.strip()]
+        merged_tags = []
+        for t in [x.lstrip("#") for x in cap_tags] + extra_tags:
+            if t and t.lower() not in [m.lower() for m in merged_tags]:
+                merged_tags.append(t)
+        return {
+            "skip": False,
+            "title": headline[:title_max].rstrip(),
+            "description": base_caption,
+            "tags": merged_tags[:15],
+            "appendShortsTag": append_shorts,
+        }
+
+    if fm.get("enabled") is False:
+        return {"skip": False, "caption": base_caption, "firstComment": base_comment}
+
+    body, tags = _split_body_and_hashtags(base_caption)
+    if platform == "facebook":
+        fb_cfg = fm.get("facebook") or {}
+        link_policy = fb_cfg.get("linkPolicy") or config.get("posts", {}).get("linkRule") or "first_comment"
+        max_tags = max(0, int(fb_cfg.get("maxHashtags", 5)))
+        max_chars = max(200, int(fb_cfg.get("maxChars", 1200)))
+        clean_body = re.sub(r"https?://\S+", "", body).strip() if link_policy in ("first_comment", "none") else body
+        chosen_tags = " ".join(tags[:max_tags])
+        parts = [clean_body]
+        if link_policy == "inline" and source_url and source_url not in clean_body:
+            parts.append(f"Read more: {source_url}")
+        if chosen_tags:
+            parts.append(chosen_tags)
+        fb_caption = "\n\n".join([p for p in parts if p]).strip()[:max_chars]
+        fb_comment = ""
+        if link_policy == "first_comment":
+            fb_comment = base_comment or (f"Read more: {source_url}" if source_url else "")
+        return {"skip": False, "caption": fb_caption, "firstComment": fb_comment}
+
+    if platform == "telegram":
+        tg_cfg = fm.get("telegram") or {}
+        style = tg_cfg.get("style", "punchy_summary")
+        include_link = bool(tg_cfg.get("includeLink", True))
+        max_tags = max(0, int(tg_cfg.get("maxHashtags", 3)))
+        max_chars = max(160, min(1000, int(tg_cfg.get("maxChars", 650))))
+        clean_body = re.sub(r"https?://\S+", "", body).strip()
+        chosen_tags = " ".join(tags[:max_tags])
+        if style == "headline_link":
+            tg_parts = [headline]
+            if hook and hook.lower() != headline.lower():
+                tg_parts.append(hook)
+        elif style == "full_caption":
+            tg_parts = [clean_body]
+        else:
+            # punchy_summary: headline + concise first 1-2 sentences
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_body.replace("\n", " ")) if s.strip()]
+            short_body = " ".join(sentences[:2])[:max_chars].strip()
+            if short_body.lower().startswith(headline.lower()[:40]):
+                tg_parts = [short_body]
+            else:
+                tg_parts = [headline, short_body] if short_body else [headline]
+        if include_link and source_url:
+            tg_parts.append(f"🔗 {source_url}")
+        if chosen_tags:
+            tg_parts.append(chosen_tags)
+        tg_caption = "\n\n".join([p for p in tg_parts if p]).strip()[:1020]
+        return {"skip": False, "caption": tg_caption, "firstComment": ""}
+
+    return {"skip": False, "caption": base_caption, "firstComment": base_comment}
+
+
+def evaluate_risk_triggers(config: dict, post_data: dict) -> list:
+    triggers = (config.get("approvalMode") or {}).get("riskTriggers") or {}
+    reasons = []
+    if triggers.get("factLockWarning", True):
+        if post_data.get("factCheckStatus") not in (None, "", "verified"):
+            reasons.append(f"Fact-Lock status={post_data.get('factCheckStatus')}")
+        elif post_data.get("spellingFixes"):
+            reasons.append(f"Fact-Lock auto-corrected {len(post_data.get('spellingFixes'))} name(s)")
+    if triggers.get("fallbackVisual", True):
+        vtier = str(post_data.get("visualTier") or "")
+        if vtier in ("tier_c_branded_card", "tier_d_local_fallback"):
+            reasons.append(f"Visual fallback used ({vtier})")
+    if triggers.get("breakingKeywords", True):
+        blob = f"{post_data.get('headline', '')} {post_data.get('caption', '')}".lower()
+        hit = re.search(r"\b(breaking|died|death|arrested|lawsuit|scam|hacked|banned|suspended|crash|leaked|rumor|alleged)\b", blob)
+        if hit:
+            reasons.append(f"Sensitive/breaking keyword: '{hit.group(1)}'")
+    return reasons
+
+
+def resolve_telegram_approval_creds():
+    """Resolve Telegram approval bot token & chat ID with source env var names (never prints values)."""
+    bot_token, bot_src = "", ""
+    for env_name in ("TG_APPROVAL_BOT_TOKEN", "TG_BOT_TOKEN"):
+        val = (os.getenv(env_name, "") or "").strip()
+        if val:
+            bot_token, bot_src = val, env_name
+            break
+    chat_id, chat_src = "", ""
+    for env_name in ("TG_APPROVAL_CHAT_ID", "ALERT_TELEGRAM_CHAT_ID", "TG_CHAT_ID", "TG_CHANNEL_ID"):
+        val = (os.getenv(env_name, "") or "").strip()
+        if val:
+            chat_id, chat_src = val, env_name
+            break
+    return bot_token, bot_src, chat_id, chat_src
+
+
+def send_telegram_approval_test_ping(config: dict) -> bool:
+    """Send a safe diagnostic test ping to confirm Telegram bot delivery without generating/publishing a post."""
+    bot_token, bot_src, chat_id, chat_src = resolve_telegram_approval_creds()
+    page_name = config.get("page", {}).get("name", "AutoPost Studio")
+    ap_mode = str((config.get("approvalMode") or {}).get("mode") or "auto").strip().lower()
+    print(f"[TelegramTest] Page={page_name} | approvalMode={ap_mode} | engine=v{ENGINE_VERSION}")
+    print(f"[TelegramTest] Resolved token source: {bot_src or 'MISSING'} | Resolved chat source: {chat_src or 'MISSING'}")
+    if not bot_token or not chat_id:
+        print("[TelegramTest] FAILED: Missing bot token or chat ID in GitHub Actions Secrets (TG_APPROVAL_BOT_TOKEN/TG_BOT_TOKEN + TG_APPROVAL_CHAT_ID/TG_CHAT_ID).")
+        return False
+    base_url = f"https://api.telegram.org/bot{bot_token}"
+    ping_text = redact_secrets(
+        f"✅ AutoPost Studio Telegram Test Ping\n"
+        f"Page: {page_name}\n"
+        f"Engine: v{ENGINE_VERSION} | Approval Mode: {ap_mode}\n"
+        f"Token Source: {bot_src} | Chat Source: {chat_src}"
+    )
+    try:
+        r = requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": ping_text}, timeout=20)
+        resp = r.json()
+        if not resp.get("ok"):
+            print(f"[TelegramTest] FAILED: Telegram API rejected sendMessage ({redact_secrets(resp)})")
+            return False
+        msg_id = resp.get("result", {}).get("message_id")
+        print(f"[TelegramTest] OK: Delivered test ping message_id={msg_id} via {bot_src} -> {chat_src}.")
+        return True
+    except Exception as exc:
+        print(f"[TelegramTest] FAILED: Request error ({redact_secrets(exc)})")
+        return False
+
+
+def request_telegram_approval(config: dict, post_data: dict, card_path: Path, morphed_map: dict, target_platforms: list):
+    """Human-in-the-loop Telegram Approval Gate. Secrets come strictly from GitHub Secrets env vars."""
+    ap_cfg = config.get("approvalMode") or {}
+    mode = str(ap_cfg.get("mode") or "auto").strip().lower()
+    if mode == "auto" or not target_platforms:
+        return True, "auto"
+
+    risk_reasons = evaluate_risk_triggers(config, post_data)
+    if mode == "risky_only" and not risk_reasons:
+        print("[ApprovalGate] Mode=risky_only — zero risk triggers detected. Proceeding automatically.")
+        return True, "low_risk_auto"
+
+    bot_token, bot_src, chat_id, chat_src = resolve_telegram_approval_creds()
+    print(f"[ApprovalGate] mode={mode} | token_source={bot_src or 'MISSING'} | chat_source={chat_src or 'MISSING'}")
+    if not bot_token or not chat_id:
+        print(f"[ApprovalGate] Approval required (mode={mode}) but TG_APPROVAL_BOT_TOKEN/TG_BOT_TOKEN or TG_APPROVAL_CHAT_ID/TG_CHAT_ID is not set in Secrets. Skipping publish safely.")
+        return False, "missing_telegram_secrets"
+
+    timeout_min = max(1, min(45, int(ap_cfg.get("timeoutMinutes") or 15)))
+    run_id = hashlib.sha256(f"{time.time()}-{post_data.get('headline', '')}".encode("utf-8")).hexdigest()[:6]
+    base_url = f"https://api.telegram.org/bot{bot_token}"
+
+    # Clear old update offset so stale commands are ignored
+    last_offset = None
+    try:
+        upd = requests.get(f"{base_url}/getUpdates", params={"offset": -1, "timeout": 1}, timeout=10).json()
+        results = upd.get("result") or []
+        if results:
+            last_offset = results[-1]["update_id"] + 1
+    except Exception:
+        pass
+
+    page_name = config.get("page", {}).get("name", "AutoPost")
+    plat_label = ", ".join(target_platforms)
+    vtier = post_data.get("visualTier") or "standard"
+    fc_status = post_data.get("factCheckStatus") or "verified"
+    first_plat = target_platforms[0]
+    sample_cap = (morphed_map.get(first_plat, {}).get("caption") or post_data.get("caption") or "").strip()
+    reason_line = f"Triggers: {', '.join(risk_reasons)}" if risk_reasons else f"Mode: {mode}"
+    header_lines = [
+        f"📲 APPROVAL NEEDED — {page_name} [#{run_id}]",
+        f"Targets: {plat_label} | Visual: {vtier} | Fact-Lock: {fc_status}",
+        reason_line,
+        f"Headline: {(post_data.get('headline') or '')[:140]}",
+        "",
+        sample_cap[:520],
+        "",
+        f"Tap a button below or reply APPROVE / REJECT within {timeout_min}m.",
+    ]
+    preview_text = redact_secrets("\n".join(header_lines))[:1020]
+    reply_markup = json.dumps({
+        "inline_keyboard": [[
+            {"text": "✅ Approve & Publish", "callback_data": f"approve:{run_id}"},
+            {"text": "❌ Reject / Skip", "callback_data": f"reject:{run_id}"},
+        ]]
+    })
+
+    try:
+        if card_path and Path(card_path).exists():
+            img_bytes = Path(card_path).read_bytes()
+            r = requests.post(
+                f"{base_url}/sendPhoto",
+                data={"chat_id": chat_id, "caption": preview_text, "reply_markup": reply_markup},
+                files={"photo": (Path(card_path).name, img_bytes, "image/jpeg")},
+                timeout=45,
+            )
+        else:
+            r = requests.post(
+                f"{base_url}/sendMessage",
+                data={"chat_id": chat_id, "text": preview_text, "reply_markup": reply_markup},
+                timeout=30,
+            )
+        resp = r.json()
+        if not resp.get("ok"):
+            print(f"[ApprovalGate] Failed to send Telegram approval card ({redact_secrets(resp)}). Skipping publish safely.")
+            return False, "send_failed"
+        print(f"[ApprovalGate] Sent preview card [#{run_id}] to Telegram. Waiting up to {timeout_min}m for Approve/Reject...")
+    except Exception as exc:
+        print(f"[ApprovalGate] Telegram approval send error ({redact_secrets(exc)}). Skipping publish safely.")
+        return False, "send_error"
+
+    deadline = time.time() + (timeout_min * 60)
+    while time.time() < deadline:
+        try:
+            params = {"timeout": 10}
+            if last_offset is not None:
+                params["offset"] = last_offset
+            res = requests.get(f"{base_url}/getUpdates", params=params, timeout=20).json()
+            for item in res.get("result") or []:
+                last_offset = item["update_id"] + 1
+                cb = item.get("callback_query")
+                if cb:
+                    cb_data = str(cb.get("data") or "")
+                    cb_chat = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+                    if cb_data == f"approve:{run_id}" and (not chat_id.lstrip("-").isdigit() or cb_chat == chat_id):
+                        requests.post(f"{base_url}/answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Approved! Publishing now..."}, timeout=10)
+                        requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": f"✅ Approved [#{run_id}] — publishing to {plat_label}..."}, timeout=10)
+                        print(f"[ApprovalGate] Approved via Telegram button [#{run_id}].")
+                        return True, "approved"
+                    if cb_data == f"reject:{run_id}" and (not chat_id.lstrip("-").isdigit() or cb_chat == chat_id):
+                        requests.post(f"{base_url}/answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Rejected. Skipping publish."}, timeout=10)
+                        requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": f"❌ Rejected [#{run_id}] — publish skipped."}, timeout=10)
+                        print(f"[ApprovalGate] Rejected via Telegram button [#{run_id}].")
+                        return False, "rejected"
+                msg = item.get("message") or item.get("channel_post")
+                if msg:
+                    msg_chat = str(msg.get("chat", {}).get("id", ""))
+                    txt = str(msg.get("text") or "").strip().lower()
+                    if not chat_id.lstrip("-").isdigit() or msg_chat == chat_id:
+                        if txt in ("approve", "yes", "ok", "publish", f"approve {run_id}"):
+                            requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": f"✅ Approved [#{run_id}] — publishing to {plat_label}..."}, timeout=10)
+                            print(f"[ApprovalGate] Approved via Telegram reply [#{run_id}].")
+                            return True, "approved"
+                        if txt in ("reject", "no", "skip", "cancel", f"reject {run_id}"):
+                            requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": f"❌ Rejected [#{run_id}] — publish skipped."}, timeout=10)
+                            print(f"[ApprovalGate] Rejected via Telegram reply [#{run_id}].")
+                            return False, "rejected"
+        except Exception as exc:
+            print(f"[ApprovalGate] Poll warning ({redact_secrets(exc)}); retrying...")
+        time.sleep(5)
+
+    try:
+        requests.post(f"{base_url}/sendMessage", data={"chat_id": chat_id, "text": f"⏱ Approval timed out after {timeout_min}m [#{run_id}]. Publish skipped cleanly."}, timeout=10)
+    except Exception:
+        pass
+    print(f"[ApprovalGate] Timed out after {timeout_min}m without approval [#{run_id}]. Skipping publish cleanly.")
+    return False, "timeout"
 
 
 def pop_approved_queue_item():
@@ -1466,15 +2133,25 @@ def main():
     parser.add_argument("--mode", default="post", choices=["post", "reel"])
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--test-telegram", action="store_true")
     parser.add_argument("--image-url", default="")
     args = parser.parse_args()
 
     config = load_json(Path(args.config), {})
-    if not config.get("page", {}).get("active", True):
-        print("[Runner] Page is paused in AutoPost Studio. Exiting.")
+    if args.test_telegram:
+        ok = send_telegram_approval_test_ping(config)
+        if not ok:
+            raise SystemExit(1)
+        return
+
+    page_cfg = config.get("page", {})
+    if (not page_cfg.get("active", True)) or bool(page_cfg.get("emergencyPause", False)):
+        print("[KillSwitch] Page is paused (Emergency Pause / Kill Switch active in AutoPost Studio). Exiting.")
         return
 
     draft_file = OUTPUT_DIR / "current_post.json"
+
+    reels_enabled = bool(config.get("reels", {}).get("enabled", False))
 
     if args.generate_only or (not args.generate_only and not args.publish):
         effective_mode = args.mode
@@ -1485,7 +2162,7 @@ def main():
             if not queued:
                 print("[Queue] No approved items in queue.json. Skipping run.")
                 return
-            if queued.get("type") == "reel" or queued.get("platform") == "youtube" or queued.get("aspectRatio") == "9:16":
+            if reels_enabled and (queued.get("type") == "reel" or queued.get("platform") == "youtube" or queued.get("aspectRatio") == "9:16"):
                 effective_mode = "reel"
             post_data = {
                 "headline": queued.get("headline", ""),
@@ -1494,17 +2171,21 @@ def main():
                 "firstComment": queued.get("firstComment", ""),
                 "visualCue": queued.get("visualCue", ""),
                 "sourceImageUrl": queued.get("sourceImageUrl", ""),
+                "sourceUrl": queued.get("sourceUrl", ""),
             }
         else:
-            if effective_mode == "post" and "youtube" in config.get("page", {}).get("platforms", []) and not any(p in config.get("page", {}).get("platforms", []) for p in ("facebook", "instagram")):
+            if reels_enabled and effective_mode == "post" and "youtube" in config.get("page", {}).get("platforms", []) and not any(p in config.get("page", {}).get("platforms", []) for p in ("facebook", "instagram")):
                 effective_mode = "reel"
+            if effective_mode == "reel" and not reels_enabled:
+                print("[MediaGuard] Reels disabled in config — skipping reel mode and running 4:5 post mode.")
+                effective_mode = "post"
             post_data = generate_copy_with_ai(config, mode=effective_mode)
 
         if not check_and_increment_budget(config, "image" if effective_mode == "post" else "video"):
             return
 
         card_path = generate_ai_image(config, post_data, mode=effective_mode)
-        if effective_mode == "reel" and not (OUTPUT_DIR / "reel_video.mp4").exists() and card_path.exists():
+        if effective_mode == "reel" and reels_enabled and not (OUTPUT_DIR / "reel_video.mp4").exists() and card_path.exists():
             render_free_reel_video(card_path, post_data, config)
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         save_json(draft_file, post_data)
@@ -1521,15 +2202,70 @@ def main():
         card_path = OUTPUT_DIR / "post_card.jpg"
         video_path = OUTPUT_DIR / "reel_video.mp4"
         platforms = config.get("page", {}).get("platforms", [])
+        rg = get_rate_limit_guard(config)
 
-        if "facebook" in platforms:
-            publish_facebook(card_path, post_data.get("caption", ""), post_data.get("firstComment", ""))
-        if "instagram" in platforms:
-            publish_instagram(args.image_url, post_data.get("caption", ""))
-        if "youtube" in platforms:
-            if not video_path.exists() and card_path.exists():
-                render_free_reel_video(card_path, post_data, config)
-            publish_youtube_shorts(video_path, post_data, config)
+        def _guarded_publish(plat: str, pub_mode: str, fn):
+            allowed, reason = check_publish_rate_limit(config, plat, pub_mode)
+            if not allowed:
+                print(f"[RateLimitGuard] Skipped {plat} ({pub_mode}): {reason}.")
+                return False
+            try:
+                did_pub = fn()
+                if did_pub is not False:
+                    record_publish_outcome(plat, pub_mode, success=True)
+                return False
+            except PlatformBlockError as exc:
+                blocks = record_publish_outcome(plat, pub_mode, success=False, is_block=True, reason=str(exc))
+                print(f"[RateLimitGuard] {plat} block/rate-limit #{blocks}: {redact_secrets(exc)}")
+                if rg["pauseOnRepeatedBlocks"] and blocks >= rg["maxConsecutiveBlocks"]:
+                    print(f"[RateLimitGuard] Halting further publish attempts for this run after {blocks} consecutive blocks on {plat}.")
+                    send_redacted_block_alert(config, plat, blocks, str(exc))
+                    return True
+                raise
+
+        paused_platforms = set(config.get("page", {}).get("pausedPlatforms") or [])
+        target_platforms = []
+        morphed_map = {}
+        for plat in platforms:
+            if plat in paused_platforms:
+                print(f"[PlatformGuard] Skipped {plat}: paused via per-platform toggle in AutoPost Studio (config & secrets preserved).")
+                continue
+            adapted = morph_post_for_platform(post_data, config, plat)
+            if adapted.get("skip"):
+                print(f"[FormatMorph] Skipped {plat}: {adapted.get('reason', 'disabled')}.")
+                continue
+            morphed_map[plat] = adapted
+            target_platforms.append(plat)
+
+        if not target_platforms:
+            print("[Runner] No active unpaused platforms eligible to publish. Exiting cleanly.")
+            return
+
+        approved, ap_reason = request_telegram_approval(config, post_data, card_path, morphed_map, target_platforms)
+        if not approved:
+            print(f"[ApprovalGate] Publish halted cleanly (reason={ap_reason}).")
+            return
+
+        for plat in target_platforms:
+            adapted = morphed_map[plat]
+            halted = False
+            if plat == "facebook":
+                halted = _guarded_publish("facebook", args.mode, lambda a=adapted: publish_facebook(card_path, a.get("caption", ""), a.get("firstComment", "")))
+            elif plat == "instagram":
+                halted = _guarded_publish("instagram", args.mode, lambda a=adapted: publish_instagram(args.image_url, a.get("caption", "")))
+            elif plat == "youtube":
+                def _pub_yt(a=adapted):
+                    if not reels_enabled:
+                        print("[MediaGuard] Reels disabled — skipping 9:16 video render & YouTube upload.")
+                        return False
+                    if not video_path.exists() and card_path.exists():
+                        render_free_reel_video(card_path, post_data, config)
+                    return publish_youtube_shorts(video_path, post_data, config, yt_meta=a)
+                halted = _guarded_publish("youtube", "reel", _pub_yt)
+            elif plat == "telegram":
+                halted = _guarded_publish("telegram", args.mode, lambda a=adapted: publish_telegram(card_path, a.get("caption", "")))
+            if halted:
+                break
 
 
 if __name__ == "__main__":

@@ -1,0 +1,137 @@
+{
+  "studioVersion": "1.1",
+  "page": {
+    "id": "page_mxvig5a4_qu6r9",
+    "name": "Vibe Arena",
+    "niche": "Cricket",
+    "active": true,
+    "platforms": [
+      "facebook"
+    ]
+  },
+  "posts": {
+    "sourceMode": "rss_news",
+    "language": "English",
+    "sourceUrl": "https://www.theguardian.com/sport/cricket/rss",
+    "sourceUrls": [
+      "https://www.theguardian.com/sport/cricket/rss",
+      "https://feeds.bbci.co.uk/sport/cricket/rss.xml",
+      "https://www.espncricinfo.com/rss/content/story/feeds/0.xml",
+      "https://indianexpress.com/section/sports/cricket/feed/"
+    ],
+    "masterPrompt": "Write punchy, exciting breaking cricket news updates and match highlights. Start with a strong, attention-grabbing hook, summarize key match stats or news in 2–3 short bullet points, and end with an engaging question to encourage comments. Keep the tone energetic and avoid long paragraphs.",
+    "visualPrompt": "Clean, modern dark-themed sports news card layout (4:5 portrait). Use vibrant stadium lighting accents, bold readable headline typography at the bottom, keep player faces uncropped, and avoid cluttered text.",
+    "hashtags": "#Cricket #CricketNews #VibeArena #IPL #ICC #WorldCricket",
+    "linkRule": "no_links",
+    "scheduleCronUtc": "30 */4 * * *",
+    "textAi": {
+      "providerKey": "gemini",
+      "name": "Google Gemini",
+      "planMode": "free",
+      "freeImageEndpoint": "https://image.pollinations.ai/prompt/",
+      "model": "gemini-3.5-flash-lite",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+      "secretEnv": "GEMINI_API_KEY",
+      "capabilities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "models": {
+        "text": "gemini-3.5-flash-lite",
+        "image": "pollinations/flux",
+        "video": "veo-2.0-generate-001",
+        "audio": "gemini-2.5-flash-preview-tts"
+      }
+    },
+    "imageAi": {
+      "providerKey": "gemini",
+      "name": "Google Gemini",
+      "planMode": "free",
+      "freeImageEndpoint": "https://image.pollinations.ai/prompt/",
+      "model": "pollinations/flux",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+      "secretEnv": "GEMINI_API_KEY",
+      "capabilities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "models": {
+        "text": "gemini-3.5-flash-lite",
+        "image": "pollinations/flux",
+        "video": "veo-2.0-generate-001",
+        "audio": "gemini-2.5-flash-preview-tts"
+      }
+    }
+  },
+  "reels": {
+    "enabled": true,
+    "duration": "45s",
+    "aspectRatio": "1:1",
+    "hookStyle": "Bold breaking-news headline pop-up on screen + shocking match stat or question + fast zoom cut",
+    "visualPrompt": "High-energy dark sports broadcast motion-graphic style with stadium floodlight glow, dynamic camera pan/zoom over cricket action visuals, bold lower-third captions, clean modern typography.",
+    "scriptPrompt": "Fast-paced, energetic sports commentator tone. Short punchy sentences (max 8–10 words per line), highlight the key match turning point or breaking stat, and end with a quick question to drive comments.",
+    "subtitles": "bold_pop",
+    "musicVibe": "",
+    "scheduleCronUtc": "0 14,23 * * *",
+    "videoAi": {
+      "providerKey": "gemini",
+      "name": "Google Gemini",
+      "planMode": "free",
+      "freeImageEndpoint": "https://image.pollinations.ai/prompt/",
+      "model": "veo-2.0-generate-001",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+      "secretEnv": "GEMINI_API_KEY",
+      "capabilities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "models": {
+        "text": "gemini-3.5-flash-lite",
+        "image": "pollinations/flux",
+        "video": "veo-2.0-generate-001",
+        "audio": "gemini-2.5-flash-preview-tts"
+      }
+    },
+    "voiceAi": {
+      "providerKey": "gemini",
+      "name": "Google Gemini",
+      "planMode": "free",
+      "freeImageEndpoint": "https://image.pollinations.ai/prompt/",
+      "model": "gemini-2.5-flash-preview-tts",
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+      "secretEnv": "GEMINI_API_KEY",
+      "capabilities": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "models": {
+        "text": "gemini-3.5-flash-lite",
+        "image": "pollinations/flux",
+        "video": "veo-2.0-generate-001",
+        "audio": "gemini-2.5-flash-preview-tts"
+      }
+    }
+  },
+  "brandKit": {
+    "automationMode": "full_auto",
+    "watermarkPos": "bottom_right",
+    "cardTheme": "dark_broadcast",
+    "primaryColor": "#6366f1",
+    "accentColor": "#10b981",
+    "characterNotes": "",
+    "hasLogo": false,
+    "referenceImageCount": 0
+  },
+  "budgetGuard": {
+    "maxImagesPerDay": 5,
+    "maxVideosPerDay": 2
+  }
+}

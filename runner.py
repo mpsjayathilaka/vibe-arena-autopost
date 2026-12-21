@@ -1244,31 +1244,101 @@ def generate_ai_image(config: dict, post_data: dict, mode: str = "post") -> Path
     raise RuntimeError(f"Unsupported Image AI provider: {image_ai.get('name', 'Unknown')}")
 
 
+def resolve_facebook_page_token(page_id: str, raw_token: str) -> str:
+    """Ensure we authenticate to /{page_id}/photos and /{page_id}/feed with a Page Access Token.
+    If a User Access Token with pages_manage_posts/pages_show_list was provided, exchange it
+    for the target Page's Access Token via Graph API so Meta never rejects with deprecated publish_actions."""
+    try:
+        me_res = requests.get(
+            "https://graph.facebook.com/v21.0/me",
+            params={"fields": "id,name", "access_token": raw_token},
+            timeout=20,
+        )
+        if me_res.ok:
+            me_data = me_res.json()
+            if str(me_data.get("id", "")).strip() == page_id:
+                return raw_token
+    except Exception:
+        pass
+
+    try:
+        pg_res = requests.get(
+            f"https://graph.facebook.com/v21.0/{page_id}",
+            params={"fields": "access_token,name", "access_token": raw_token},
+            timeout=20,
+        )
+        if pg_res.ok:
+            pg_data = pg_res.json()
+            if pg_data.get("access_token"):
+                print(f"[Facebook] Resolved Page Access Token for page_id={page_id}.")
+                return str(pg_data["access_token"]).strip()
+    except Exception:
+        pass
+
+    try:
+        acc_res = requests.get(
+            "https://graph.facebook.com/v21.0/me/accounts",
+            params={"fields": "id,name,access_token", "limit": 100, "access_token": raw_token},
+            timeout=20,
+        )
+        if acc_res.ok:
+            for item in acc_res.json().get("data", []):
+                if str(item.get("id", "")).strip() == page_id and item.get("access_token"):
+                    print(f"[Facebook] Resolved Page Access Token via /me/accounts for page_id={page_id}.")
+                    return str(item["access_token"]).strip()
+    except Exception:
+        pass
+
+    return raw_token
+
+
 def publish_facebook(image_path: Path, caption: str, first_comment: str = ""):
     page_id = os.getenv("FB_PAGE_ID", "").strip()
-    token = (os.getenv("META_ACCESS_TOKEN", "") or os.getenv("FB_PAGE_ACCESS_TOKEN", "")).strip()
-    if not page_id or not token:
-        print("[Facebook] Skipped (FB_PAGE_ID or META_ACCESS_TOKEN not set).")
+    raw_token = (os.getenv("FB_PAGE_ACCESS_TOKEN", "") or os.getenv("META_ACCESS_TOKEN", "")).strip()
+    if not page_id or not raw_token:
+        print("[Facebook] Skipped (FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN / META_ACCESS_TOKEN not set).")
         return
+    if page_id.lower() == "me":
+        raise RuntimeError("Facebook publish error: FB_PAGE_ID must be a numeric Page ID, not 'me'.")
 
-    url = f"https://graph.facebook.com/v21.0/{page_id}/photos"
-    with open(image_path, "rb") as f:
+    page_token = resolve_facebook_page_token(page_id, raw_token)
+    has_image = bool(image_path and Path(image_path).exists())
+
+    if has_image:
+        url = f"https://graph.facebook.com/v21.0/{page_id}/photos"
+        with open(image_path, "rb") as f:
+            r = requests.post(
+                url,
+                data={"caption": caption, "published": "true", "access_token": page_token},
+                files={"source": f},
+                timeout=60,
+            )
+    else:
+        url = f"https://graph.facebook.com/v21.0/{page_id}/feed"
         r = requests.post(
             url,
-            data={"caption": caption, "access_token": token},
-            files={"source": f},
+            data={"message": caption, "access_token": page_token},
             timeout=60,
         )
+
     data = r.json()
     if "error" in data:
-        raise RuntimeError(f"Facebook publish error: {data['error']}")
+        err = data["error"]
+        err_msg = redact_secrets(str(err))
+        if err.get("code") == 200 or "publish_actions" in str(err.get("message", "")):
+            raise RuntimeError(
+                f"Facebook publish error (Page Access Token required for page_id={page_id} with "
+                f"pages_manage_posts & pages_read_engagement — User tokens trigger Meta's deprecated "
+                f"publish_actions error; re-sync your Page Access Token in AutoPost Studio): {err_msg}"
+            )
+        raise RuntimeError(f"Facebook publish error: {err_msg}")
     post_id = data.get("post_id") or data.get("id")
-    print(f"[Facebook] Published post_id={post_id}")
+    print(f"[Facebook] Published post_id={post_id} via {'/photos' if has_image else '/feed'}")
 
     if first_comment and post_id:
         cr = requests.post(
             f"https://graph.facebook.com/v21.0/{post_id}/comments",
-            data={"message": first_comment, "access_token": token},
+            data={"message": first_comment, "access_token": page_token},
             timeout=30,
         )
         print(f"[Facebook] First comment response: {cr.status_code}")

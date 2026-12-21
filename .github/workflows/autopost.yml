@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Content format (post = 4:5, reel = 9:16 Shorts/Reel)'
+        description: 'Content format (post = 4:5, reel = 9:16, test_telegram = send approval ping)'
         required: false
         default: 'post'
         type: choice
         options:
           - post
           - reel
+          - test_telegram
   schedule:
     - cron: '30 */4 * * *' # Posts
     - cron: '0 14,23 * * *' # Reels/Shorts (9:16)
@@ -23,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -49,15 +50,30 @@ jobs:
           echo "value=$RUN_MODE" >> "$GITHUB_OUTPUT"
           echo "Selected AutoPost mode: $RUN_MODE"
 
-      - name: Generate Content, 9:16 Shorts / 4:5 Card & Media
+      - name: Send Telegram Approval Test Ping
+        if: ${{ steps.mode.outputs.value == 'test_telegram' }}
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          TG_APPROVAL_BOT_TOKEN: ${{ secrets.TG_APPROVAL_BOT_TOKEN }}
+          TG_APPROVAL_CHAT_ID: ${{ secrets.TG_APPROVAL_CHAT_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python runner.py --config autopost.config.json --test-telegram
+
+      - name: Generate Content, 9:16 Shorts / 4:5 Card & Media
+        if: ${{ steps.mode.outputs.value != 'test_telegram' }}
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          TG_APPROVAL_BOT_TOKEN: ${{ secrets.TG_APPROVAL_BOT_TOKEN }}
+          TG_APPROVAL_CHAT_ID: ${{ secrets.TG_APPROVAL_CHAT_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python runner.py --config autopost.config.json --mode "${{ steps.mode.outputs.value }}" --generate-only
 
       - name: Commit Generated Media & Usage Log
+        if: ${{ steps.mode.outputs.value != 'test_telegram' }}
         run: |
           git config user.name "AutoPost Studio Bot"
           git config user.email "bot@autopoststudio.local"
@@ -66,10 +82,21 @@ jobs:
           git push
 
       - name: Publish to Social Media
+        if: ${{ steps.mode.outputs.value != 'test_telegram' }}
         env:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          TG_APPROVAL_BOT_TOKEN: ${{ secrets.TG_APPROVAL_BOT_TOKEN }}
+          TG_APPROVAL_CHAT_ID: ${{ secrets.TG_APPROVAL_CHAT_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python runner.py --config autopost.config.json --mode "${{ steps.mode.outputs.value }}" --publish --image-url "https://raw.githubusercontent.com/mpsjayathilaka/vibe-arena-autopost/main/output/post_card.jpg"
+
+      - name: Persist Publish Rate-Limit & Guard State
+        if: ${{ always() && steps.mode.outputs.value != 'test_telegram' }}
+        run: |
+          git config user.name "AutoPost Studio Bot"
+          git config user.email "bot@autopoststudio.local"
+          git add usage_log.json posted_history.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "Update publish rate-limit guard log" && git push)

@@ -637,11 +637,12 @@ def generate_copy_with_ai(config: dict, mode: str = "post") -> dict:
 
     source_context = ""
     if feed_item:
+        article_excerpt_line = f"Article Excerpt: {article_body[:1400]}\n" if article_body else ""
         source_context = (
             f"\nLatest Feed Story:\n"
             f"Title: {feed_item['title']}\n"
             f"Summary: {feed_item['summary']}\n"
-            f"{f'Article Excerpt: {article_body[:1400]}\n' if article_body else ''}"
+            f"{article_excerpt_line}"
             f"Link: {feed_item['link']}\n"
             f"{fact_lock_block}"
         )
